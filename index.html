@@ -125,7 +125,7 @@ function clearAll(){ if(idb) STORES.forEach(s => { try { idb.transaction(s,'read
 
 const uid = () => Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const DEFAULTS = () => ({gym:'Plus Fitness',coreOnly:false,introOn:true,introEnd:'2026-11-06',startDate:today(),
-  blockStart:'2026-11-07',blockLen:5,autoDeload:true,deloadUntil:null,highRepUntil:null,checkins:[],machines:{},overrides:{},stall:{}});
+  blockStart:'2026-11-14',blockLen:5,autoDeload:true,deloadUntil:null,highRepUntil:null,checkins:[],machines:{},overrides:{},stall:{}});
 const S = {settings:null,plan:[],workouts:[],sets:[],body:[]};
 const saveSettings = () => put('kv',{id:'settings',v:S.settings});
 const savePlan = () => put('kv',{id:'plan',v:S.plan});
@@ -139,9 +139,38 @@ async function load(){
   const kv = await getAll('kv');
   const st = kv.find(x => x.id==='settings'), pl = kv.find(x => x.id==='plan');
   S.settings = Object.assign(DEFAULTS(), st ? st.v : {});
-  S.plan = pl ? pl.v : JSON.parse(JSON.stringify(SEED));
+  if(pl){ S.plan = pl.v; migratePlan(); }
+  else { S.plan = freshPlan(); S.settings.planVersion = PLAN_VERSION; }
   if(!st) saveSettings(); if(!pl) savePlan();
   S.workouts = await getAll('workouts'); S.sets = await getAll('sets'); S.body = await getAll('body');
+}
+
+/* ---------- plan versions ---------- */
+const PLAN_VERSION = 2;
+function applyV2(plan){
+  const f = (day,name) => plan.find(p => p.day===day && p.exercise===name);
+  const sap = f('Thu','Straight-arm cable pulldown');
+  if(sap) Object.assign(sap,{exercise:'Wide overhand cable row (lat bar)',repMin:8,repMax:12,effort:'RPE 8',rest:'90 s',restSec:90,baseline:'New. Start light',
+    notes:'Upper back thickness. Lat bar on the row station, grip a bit wider than shoulders, elbows flared, pull to the chest. Squeeze the shoulder blades, then spread them fully on the way back.'});
+  const npd = f('Thu','Neutral-grip cable lat pulldown');
+  if(npd) npd.notes = "Close neutral grip (V-bar if there's no neutral bar). Elbows arc down to the hips, full stretch at the top. Last set only: stretched half reps after failure (don't log them; skip in deload week).";
+  const pu = f('Sun','Wide-grip pull-up'); if(pu && !/stretch/i.test(pu.notes)) pu.notes += '. Full dead-hang stretch at the bottom of every rep';
+  const wpd = f('Sun','Wide-grip cable lat pulldown'); if(wpd && !/stretch/i.test(wpd.notes)) wpd.notes += '. Full stretch at the top of every rep';
+  const idc = f('Wed','Incline DB curl');
+  if(idc){
+    const o = idc.order, base = {day:'Wed',session:'Top Shelf Medium',type:'Medium',muscle:'Biceps',sets:2,core:false,group:'biceps-tri',effort:'To failure'};
+    plan.splice(plan.indexOf(idc),1,
+      Object.assign({},base,{id:'p-tri-a',order:o,exercise:'Tri-set 1: cable curl, arm behind body (D-handle)',repMin:8,repMax:12,rest:'none, straight to part 2',restSec:0,baseline:'New. Start light',notes:'Face away from the low cable, arm behind the body for a full biceps stretch. To failure, then straight into part 2.'}),
+      Object.assign({},base,{id:'p-tri-b',order:o+0.1,exercise:'Tri-set 2: cable curl in front (D-handle)',muscle:'Biceps (tri-set)',repMin:4,repMax:8,rest:'none, straight to part 3',restSec:0,baseline:'Same weight as part 1',notes:'Turn to face the cable, same weight, curl in front to failure.'}),
+      Object.assign({},base,{id:'p-tri-c',order:o+0.2,exercise:'Tri-set 3: rope hammer curl',muscle:'Biceps (tri-set)',repMin:4,repMax:8,rest:'2 min, then repeat',restSec:120,baseline:'Same stack, or one pin lighter',notes:'Swap to the rope, neutral grip, to failure. Parts 1–3 together count as about 1.5 sets of biceps.'}));
+  }
+  return plan;
+}
+const freshPlan = () => applyV2(JSON.parse(JSON.stringify(SEED)));
+function migratePlan(){
+  const v = S.settings.planVersion || 1; if(v >= PLAN_VERSION) return;
+  if(v < 2) applyV2(S.plan);
+  S.settings.planVersion = PLAN_VERSION; saveSettings(); savePlan();
 }
 
 /* ---------- logic ---------- */
@@ -203,7 +232,7 @@ function computeRx(it,w){
   const W = workWeight(L.sets), st = stepFor(it,W), minR = Math.min(...L.sets.map(x => x.reps));
   const need = Lrx ? Lrx.sets : sets, cap = isRaise(it) ? Math.max(15,it.repMax) : it.repMax;
   const enough = L.sets.length >= need;
-  const up = enough && (isRaise(it) ? L.sets.every(x => x.reps>=15) : L.sets.every(x => x.reps>=it.repMax && (x.rpe==null || x.rpe<=8)));
+  const up = enough && (isRaise(it) ? L.sets.every(x => x.reps>=15) : L.sets.every(x => x.reps>=it.repMax && (/failure/i.test(it.effort||'') || x.rpe==null || x.rpe<=8)));
   let rx;
   if(up) rx = W>0 ? {weight:W+st, reps:it.repMin, why:`+${kg(st)} kg: every set hit ${isRaise(it)?'15+ clean reps':'the top of the range at RPE 8 or lower'} last time`}
                   : {weight:0, reps:Math.min(cap,minR+1), why:'Bodyweight at the top of the range: add load when it feels solid'};
@@ -439,8 +468,14 @@ function logSet(it, w, weight, reps, rpe){
   V.entry[it.id] = rxNow ? {w:rxNow.weight,r:rxNow.reps,rpe} : {w:weight,r:reps,rpe};
   const target = effSets(it);
   const n = S.sets.filter(x => x.workoutId===w.id && x.exercise===it.exercise).length;
-  if(n>=target){ const items = sessionItems(w.session,w.coreOnly); const nxt = items.find(x => S.sets.filter(s => s.workoutId===w.id && s.exercise===x.exercise).length < effSets(x)); if(nxt) V.focus = nxt.id; }
-  startTimer(it.restSec||90);
+  const cnt = x => S.sets.filter(s => s.workoutId===w.id && s.exercise===x.exercise).length;
+  const items = sessionItems(w.session,w.coreOnly);
+  if(it.group){
+    const g = items.filter(x => x.group===it.group), i = g.indexOf(it);
+    const nxt = [...g.slice(i+1), ...g.slice(0,i+1)].find(x => cnt(x) < effSets(x)) || items.find(x => cnt(x) < effSets(x));
+    if(nxt) V.focus = nxt.id;
+  } else if(n>=target){ const nxt = items.find(x => cnt(x) < effSets(x)); if(nxt) V.focus = nxt.id; }
+  if(it.restSec>0) startTimer(it.restSec); else stopTimer();
   render();
 }
 
@@ -544,7 +579,7 @@ function rMore(){
     <button class="full" style="margin-top:8px" data-act="pickFile" data-k="fitnotes">Import FitNotes CSV</button>
     <input type="file" id="fileIn" accept=".json,.csv,text/csv,application/json" style="display:none"></div>
   <div class="card"><h3>Plan</h3><button class="full" data-act="resetPlan">Reset plan to the spreadsheet</button></div>
-  <div class="small mute" style="text-align:center;margin:10px 0">Training · v1.2</div>`;
+  <div class="small mute" style="text-align:center;margin:10px 0">Training · v1.3</div>`;
 }
 
 /* ---------- files ---------- */
@@ -716,7 +751,7 @@ const A = {
   pickFile: d => { const f = document.getElementById('fileIn'); f.dataset.k = d.k; f.value = ''; f.click(); },
   fnGo: () => fitnotesImport(),
   resetPlan: () => sheet(`<h2>Reset the plan?</h2><div class="small mute">Replaces your edited plan with the original spreadsheet. Logged sets are kept.</div><div class="row" style="margin-top:12px"><button class="grow" style="color:var(--bad)" data-act="resetYes">Reset</button><button class="grow" data-act="close">Cancel</button></div>`),
-  resetYes: () => { S.plan = JSON.parse(JSON.stringify(SEED)); savePlan(); closeSheet(); toast('Plan reset'); render(); },
+  resetYes: () => { S.plan = freshPlan(); S.settings.planVersion = PLAN_VERSION; saveSettings(); savePlan(); closeSheet(); toast('Plan reset'); render(); },
 };
 document.addEventListener('click', e => { const t = e.target.closest('[data-act]'); if(!t || t.disabled) return; const f = A[t.dataset.act]; if(f){ e.preventDefault(); f(t.dataset,t); } });
 document.addEventListener('input', e => {
