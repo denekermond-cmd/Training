@@ -201,21 +201,31 @@ const keyOf = (ex,gym,machine) => ex.toLowerCase()+'|'+gym+'|'+(machine||'').tri
 const setKey = x => keyOf(x.exercise,x.gym,x.machine);
 const wById = id => S.workouts.find(w => w.id===id);
 
-function lastResult(ex,gym,machine,excludeWid){
+const SESSION_TYPE = {'Top Shelf Heavy':'Heavy','Back Heavy':'Heavy','Additions':'Additions','Top Shelf Medium':'Medium','Back Medium':'Medium'};
+const typeOf = name => SESSION_TYPE[name] || null;
+function lastResult(ex,gym,machine,excludeWid,type){
   const k = keyOf(ex,gym,machine);
-  const prev = S.sets.filter(x => setKey(x)===k && x.workoutId!==excludeWid);
+  const prev = S.sets.filter(x => setKey(x)===k && x.workoutId!==excludeWid && (!type || typeOf(x.session)===type));
   if(!prev.length) return null;
   const lastDate = prev.reduce((m,x) => x.date>m ? x.date : m, '');
   const wid = prev.filter(x => x.date===lastDate).sort((a,b)=>b.ts-a.ts)[0].workoutId;
   const sets = prev.filter(x => x.workoutId===wid).sort((a,b) => a.ts-b.ts);
   return {date:lastDate, sets};
 }
+/* ---------- time of day and duration ---------- */
+function todOf(ts){ if(!ts) return null; const h = new Date(ts).getHours(); return h<11 ? 'Morning' : h<15 ? 'Midday' : 'Evening'; }
+const wTod = w => w && todOf(w.startedAt);
+const offTime = (a,b) => { const x = wTod(a), y = wTod(b); return !!(x && y && x!==y); };
+function durMin(w){ return (w && w.startedAt && w.finishedAt) ? Math.round((w.finishedAt-w.startedAt)/60000) : null; }
+function estMin(sessionName, coreOnly){ return Math.round(sessionItems(sessionName, coreOnly).reduce((a,it) => a + it.sets*((it.restSec||0)*1.25+45), 0)/60) + 15; }
+const fmtDur = m => m==null ? '' : m>=60 ? Math.floor(m/60)+'h '+pad(m%60)+'m' : m+' min';
+
 /* ---------- prescription (double progression + stalls) ---------- */
 function stepFor(it,w){ if(isDB(it.exercise)) return w<10 ? 1 : 2.5; if(/cable/i.test(it.exercise)) return 1.25; return 2.5; }
 const floorTo = (w,s) => Math.floor(w/s+1e-9)*s;
-function exHistory(it,gym,machine,excludeWid){
+function exHistory(it,gym,machine,excludeWid,type){
   const k = keyOf(it.exercise,gym,machine), by = {};
-  S.sets.forEach(x => { if(setKey(x)===k && x.workoutId!==excludeWid) (by[x.workoutId] = by[x.workoutId]||[]).push(x); });
+  S.sets.forEach(x => { if(setKey(x)===k && x.workoutId!==excludeWid && (!type || typeOf(x.session)===type)) (by[x.workoutId] = by[x.workoutId]||[]).push(x); });
   return Object.keys(by).map(wid => ({wid, w:wById(wid)||{}, sets:by[wid].sort((a,b)=>a.ts-b.ts)}))
     .filter(h => !h.w.deload && !h.w.highRep).map(h => (h.date = h.sets[0].date, h.ts = h.sets[0].ts, h))
     .sort((a,b) => a.date<b.date?1:a.date>b.date?-1:b.ts-a.ts);
@@ -224,11 +234,23 @@ function workWeight(sets){ const c = {}; sets.forEach(x => c[x.weight] = (c[x.we
 function metRx(h,r){ const s = h.sets.slice(0,r.sets); return s.length>=r.sets && s.every(x => x.weight>=r.weight-0.01 && x.reps>=r.reps); }
 function computeRx(it,w){
   const machine = machineFor(it.exercise,w.gym), k = keyOf(it.exercise,w.gym,machine);
-  const H = exHistory(it,w.gym,machine,w.id);
+  const type = typeOf(w.session), sk = k+'|'+(type||'');
+  const H = exHistory(it,w.gym,machine,w.id,type);
   const sets = effSets(it);
-  if(!H.length) return null;
+  if(!H.length){
+    const A = exHistory(it,w.gym,machine,w.id);
+    if(!A.length) return null;
+    const src = A[0], e1 = Math.max(...src.sets.map(x => e1rm(x.weight,x.reps))), st0 = stepFor(it,workWeight(src.sets));
+    const from = typeOf(src.sets[0].session);
+    const rx0 = {weight: e1>0 ? Math.max(st0, floorTo(e1/(1+(it.repMin+2)/30), st0)) : 0, reps:it.repMin, stall:0, estimate:true,
+      why:`First ${type?type.toLowerCase()+' ':''}session for this: estimated from your ${from?from.toLowerCase()+'-day':'imported'} sets (${fmt(src.date)}). Adjust if it feels off.`};
+    if(w.deload) rx0.why = 'Deload: '+rx0.why;
+    rx0.sets = sets; rx0.lastWid = src.wid;
+    return rx0;
+  }
   const L = H[0], Lrx = L.w.rx && L.w.rx[k];
-  let stall = 0; for(const h of H){ const r = h.w.rx && h.w.rx[k]; if(!r || metRx(h,r)) break; stall++; }
+  let stall = 0;
+  for(let i = 0; i < H.length; i++){ const h = H[i], r = h.w.rx && h.w.rx[k]; if(!r || metRx(h,r)) break; if(H[i+1] && offTime(h.w,H[i+1].w)) continue; stall++; }
   const W = workWeight(L.sets), st = stepFor(it,W), minR = Math.min(...L.sets.map(x => x.reps));
   const need = Lrx ? Lrx.sets : sets, cap = isRaise(it) ? Math.max(15,it.repMax) : it.repMax;
   const enough = L.sets.length >= need;
@@ -236,12 +258,14 @@ function computeRx(it,w){
   let rx;
   if(up) rx = W>0 ? {weight:W+st, reps:it.repMin, why:`+${kg(st)} kg: every set hit ${isRaise(it)?'15+ clean reps':'the top of the range at RPE 8 or lower'} last time`}
                   : {weight:0, reps:Math.min(cap,minR+1), why:'Bodyweight at the top of the range: add load when it feels solid'};
-  else if(Lrx && !metRx(L,Lrx)) rx = {weight:Lrx.weight, reps:Lrx.reps, why:'Same target again: last time fell short'};
+  else if(Lrx && !metRx(L,Lrx)) rx = {weight:Lrx.weight, reps:Lrx.reps, why: (H[1] && offTime(L.w,H[1].w))
+      ? `Same target again. Last time fell short, but it was a ${wTod(L.w).toLowerCase()} session after a ${wTod(H[1].w).toLowerCase()} one, so it isn't counted as a stall.`
+      : 'Same target again: last time fell short'};
   else rx = {weight:W, reps:Math.min(cap, Math.max(it.repMin, minR+1)), why:'Same weight, aim for one more rep'};
   if(Lrx && Lrx.light && Lrx.returnTo) rx = {weight:Lrx.returnTo.weight, reps:Lrx.returnTo.reps, why:'Back to your target after the light session'};
   rx.stall = stall;
   if(stall>=2 && Lrx && Lrx.weight>0){
-    const dec = S.settings.stall[k], decided = dec && dec.wid===L.wid;
+    const dec = S.settings.stall[sk], decided = dec && dec.wid===L.wid;
     const lightRecent = H.slice(0,6).some(h => h.w.rx && h.w.rx[k] && h.w.rx[k].light);
     if(lightRecent){ if(!decided) rx.volOffer = true; }
     else {
@@ -265,10 +289,68 @@ function rxFor(it,w){
 function stallDecide(it,action){
   const w = activeWorkout(), k = keyOf(it.exercise,w.gym,machineFor(it.exercise,w.gym));
   const r = w.rx && w.rx[k]; if(!r) return;
-  S.settings.stall[k] = {wid:r.lastWid, action}; saveSettings();
+  S.settings.stall[k+'|'+(typeOf(w.session)||'')] = {wid:r.lastWid, action}; saveSettings();
   if(action==='trim'){ it.sets = Math.max(1,it.sets-1); savePlan(); toast(it.exercise+': now '+it.sets+' sets a week'); }
   delete w.rx[k]; saveWorkout(w); V.entry[it.id] = undefined; render();
 }
+/* ---------- block report ---------- */
+function blockRange(n){ const L = S.settings.blockLen, start = addDays(S.settings.blockStart,(n-1)*L*7); return {start, end:addDays(start,(L-1)*7-1), deloadStart:addDays(start,(L-1)*7)}; }
+function blockReport(n){
+  const st = S.settings, R = blockRange(n);
+  const ws = S.workouts.filter(w => w.status==='done' && !w.deload && w.source!=='fitnotes' && w.date>=R.start && w.date<=R.end);
+  const out = {n, R, lines:[]};
+  // consistency
+  let full = 0, core = 0, missed = 0, both = 0, weeks = 0;
+  for(let wk = R.start; wk <= R.end; wk = addDays(wk,7)){ weeks++;
+    const sts = SESSIONS.map(s => sessionStatus(wk,s)); sts.forEach(x => { if(x==='Full') full++; else if(x==='Core only') core++; else if(x==='Missed') missed++; });
+    if(doneSt(sts[0]) && doneSt(sts[1])) both++; }
+  out.cons = {full, core, missed, both, weeks};
+  // timing
+  const tods = {}; ws.forEach(w => { const t = wTod(w); if(t) tods[t] = (tods[t]||0)+1; });
+  const durs = ws.map(durMin).filter(x => x!=null);
+  out.time = {tods, avg: durs.length ? Math.round(durs.reduce((a,b)=>a+b,0)/durs.length) : null};
+  // progress per exercise, per session type and gym
+  const ids = new Set(ws.map(w => w.id)), groups = {};
+  S.sets.filter(x => ids.has(x.workoutId)).forEach(x => { const key = x.exercise+'|'+typeOf(x.session)+'|'+x.gym+'|'+(x.machine||''); ((groups[key] = groups[key]||{})[x.workoutId] = groups[key][x.workoutId]||[]).push(x); });
+  out.prog = Object.entries(groups).map(([key,byW]) => {
+    const [ex,type] = key.split('|');
+    const sess = Object.values(byW).map(a => ({date:a[0].date, ts:a[0].ts, best:Math.max(...a.map(x => e1rm(x.weight,x.reps))), top:a.reduce((m,x) => (x.weight>m.weight||(x.weight===m.weight&&x.reps>m.reps))?x:m, a[0])})).sort((a,b) => a.ts-b.ts);
+    if(sess.length<2) return null;
+    const f = sess[0], l = sess[sess.length-1], ch = f.best>0 ? (l.best-f.best)/f.best*100 : (l.top.reps-f.top.reps);
+    return {ex, type, n:sess.length, f, l, ch, bw:f.best===0};
+  }).filter(Boolean).sort((a,b) => b.ch-a.ch);
+  // stalls and light sessions
+  const st2 = new Set(); ws.forEach(w => Object.entries(w.rx||{}).forEach(([k,r]) => { if(r && (r.stall>=2 || r.light)) st2.add(k.split('|')[0]+' ('+(typeOf(w.session)||'').toLowerCase()+')'); }));
+  out.stalls = [...st2];
+  out.checkin = (st.checkins||[]).filter(c => c.date>=R.start && c.date<=addDays(R.deloadStart,6)).slice(-1)[0] || null;
+  return out;
+}
+function reportText(r){
+  const c = r.cons, up = r.prog.filter(p => p.ch>0.5).length, flat = r.prog.filter(p => Math.abs(p.ch)<=0.5).length, down = r.prog.filter(p => p.ch<-0.5).length;
+  const name = p => p.ex.charAt(0).toUpperCase()+p.ex.slice(1).toLowerCase().replace(/\bdb\b/g,'DB')+' ('+(p.type||'').toLowerCase()+')';
+  const pl = p => p.bw ? `${name(p)}: ${p.f.top.reps} → ${p.l.top.reps} reps (bodyweight)` : `${name(p)}: ${kg(p.f.top.weight)}×${p.f.top.reps} → ${kg(p.l.top.weight)}×${p.l.top.reps}, est. 1RM ${p.ch>=0?'+':''}${r1(p.ch)}%`;
+  const L = [];
+  L.push(`Block ${r.n} report (${fmt(r.R.start)} to ${fmt(r.R.end)})`);
+  L.push(`Consistency: ${c.full} full, ${c.core} core-only, ${c.missed} missed. Both heavy days done in ${c.both} of ${c.weeks} weeks.`);
+  const t = Object.entries(r.time.tods).map(([k,v]) => v+' '+k.toLowerCase()).join(', ');
+  L.push(`Timing: ${t||'no times recorded'}${r.time.avg!=null?'. Average session '+fmtDur(r.time.avg):''}.`);
+  L.push(`Lifts (first vs last session this block): ${up} up, ${flat} level, ${down} down.`);
+  r.prog.slice(0,5).filter(p => p.ch>0.5).forEach(p => L.push('  + '+pl(p)));
+  r.prog.filter(p => p.ch<-0.5).forEach(p => L.push('  − '+pl(p)));
+  if(r.stalls.length) L.push('Stalled or needed a light session: '+r.stalls.join('; ')+'.');
+  if(r.checkin) L.push(`Week ${r.checkin.week} check-in: ${r.checkin.yes}/5 yes.`);
+  return L.join('\n');
+}
+function reportSheet(n){
+  const r = blockReport(n), txt = reportText(r), lines = txt.split('\n');
+  V.reportTxt = txt;
+  sheet(`<h2>${esc(lines[0])}</h2>` + lines.slice(1).map(l => `<div class="small" style="margin:8px 0;${/^  /.test(l)?'padding-left:12px;color:'+(l.trim()[0]==='+'?'var(--ok)':'var(--bad)'):''}">${esc(l.trim())}</div>`).join('') +
+    `<div class="small mute" style="margin-top:10px">Lifts compare your first and last session of the block for each exercise, by session type and gym. Deload-week sessions aren't included.</div>
+    <div class="row" style="margin-top:12px"><button class="primary grow" data-act="copyReport">Copy report</button><button class="grow" data-act="close">Close</button></div>
+    ${n>1?`<button class="full" style="margin-top:8px" data-act="report" data-n="${n-1}">Previous block</button>`:''}`);
+}
+const reportBlockNow = () => { const n = blockNo(); return blockWeek()===S.settings.blockLen ? n : Math.max(1,n-1); };
+
 function stalledRecently(){
   const from = addDays(today(),-7), keys = new Set();
   S.workouts.filter(w => w.date>=from && w.rx).forEach(w => Object.entries(w.rx).forEach(([k,r]) => { if(r && r.stall>=2) keys.add(k.split('|')[0]); }));
@@ -354,7 +436,7 @@ function rToday(){
   if(act) h += `<div class="banner blue"><b>Session in progress:</b> ${esc(act.session)} (${fmt(act.date)})<div style="margin-top:8px"><button class="primary full" data-act="resume">Resume session</button></div></div>`;
   if(introActive()) h += `<div class="banner blue small">Intro weeks: last set of every exercise is dropped until ${fmt(st.introEnd)}.</div>`;
   if(blockWeek()>0) h += `<div class="small mute">Block ${blockNo()} · week ${blockWeek()} of ${st.blockLen}${st.autoDeload?' · deload in week '+st.blockLen:''}</div>`;
-  if(deloadActive()) h += `<div class="banner small"><b>Deload week</b>${autoDeloadWeek()?' (planned)':' until '+fmt(st.deloadUntil)}: same weights, half the sets, about 1 RPE easier. Let the fatigue go.</div>`;
+  if(deloadActive()) h += `<div class="banner small"><b>Deload week</b>${autoDeloadWeek()?' (planned)':' until '+fmt(st.deloadUntil)}: same weights, half the sets, about 1 RPE easier. Let the fatigue go.${autoDeloadWeek()?`<div style="margin-top:8px"><button class="full" data-act="report" data-n="${blockNo()}">See your block ${blockNo()} report</button></div>`:''}</div>`;
   if(highRepActive()) h += `<div class="banner small"><b>High-rep week</b> until ${fmt(st.highRepUntil)}: normal sets, 12–20 reps, lighter loads, to ease aches.</div>`;
   const ci = checkinDue();
   if(ci) h += `<div class="banner blue"><b>${ci==='pre'?'Week '+blockWeek()+' check-in':'Post-deload check-in'}</b>: ${ci==='pre'?'how are you coming into the deload?':'how do you feel after the deload?'} Five quick questions.<div style="margin-top:8px"><button class="full" data-act="deload" data-k="${ci}">Start check-in</button></div></div>`;
@@ -413,14 +495,16 @@ function rSession(){
     const mine = wsets.filter(x => x.exercise===it.exercise).sort((a,b) => a.ts-b.ts);
     const focus = V.focus===it.id;
     const machine = machineFor(it.exercise,w.gym);
-    const last = lastResult(it.exercise,w.gym,machine,w.id);
+    const wType = typeOf(w.session);
+    let last = lastResult(it.exercise,w.gym,machine,w.id,wType), lastLbl = 'Last '+(wType?wType.toLowerCase()+' session':'here');
+    if(!last){ last = lastResult(it.exercise,w.gym,machine,w.id); if(last){ const t = typeOf(last.sets[0].session); lastLbl = 'Last '+(t?'on a '+t.toLowerCase()+' day':'logged'); } }
     const rx = rxFor(it,w);
     const done = mine.length >= target;
     h += `<div class="card ex ${focus?'focus':''} ${done&&!focus?'done':''}">
       <div class="exhead" data-act="focus" data-id="${it.id}"><div><h3>${esc(it.exercise)}</h3>
       <div class="small mute">${target} × ${w.highRep?'12–20':it.repMin+'–'+it.repMax} · ${esc(w.deload?it.effort+' (−1 RPE)':it.effort)} · rest ${esc(it.rest)}${isDB(it.exercise)?' · kg per hand':''}</div></div>
       <div class="count" style="color:${done?'var(--ok)':'var(--txt)'}">${mine.length}/${target}</div></div>`;
-    h += `<div class="small" style="margin-top:6px">${last ? `Last here ${fmt(last.date)}: <b>${last.sets.map(x => kg(x.weight)+'×'+x.reps+(x.rpe!=null?' @'+x.rpe:'')).join(', ')}</b>` : `<span class="mute">Nothing logged at ${esc(w.gym)}${machine?' on '+esc(machine):''} yet. Baseline: ${esc(it.baseline)}</span>`}</div>`;
+    h += `<div class="small" style="margin-top:6px">${last ? `${lastLbl} ${fmt(last.date)}: <b>${last.sets.map(x => kg(x.weight)+'×'+x.reps+(x.rpe!=null?' @'+x.rpe:'')).join(', ')}</b>` : `<span class="mute">Nothing logged at ${esc(w.gym)}${machine?' on '+esc(machine):''} yet. Baseline: ${esc(it.baseline)}</span>`}</div>`;
     if(rx) h += `<div class="rx"><b>Target: ${target} × ${rx.weight>0?kg(rx.weight)+' kg':'bodyweight'} × ${rx.reps}</b><div class="small ${rx.auto?'warn':'mute'}">${esc(rx.why)}</div>${rx.auto?`<button class="mini" style="margin-top:6px" data-act="stall" data-id="${it.id}" data-a="undo">Undo reset</button>`:''}</div>`;
     if(rx && rx.offer) h += `<div class="banner small" style="margin:8px 0 0"><b>Stalled 2 sessions in a row.</b> Do one light session at ${kg(rx.offer.weight)} kg × ${rx.offer.reps}, then go straight back to ${kg(rx.offer.returnTo.weight)} kg?<div class="row" style="margin-top:8px"><button class="okb grow" data-act="stall" data-id="${it.id}" data-a="accept">Accept</button><button class="grow" data-act="stall" data-id="${it.id}" data-a="ignore">Ignore</button></div></div>`;
     if(mine.length) h += `<ul class="sets">` + mine.map((x,i) => `<li><span>Set ${i+1}: <b>${kg(x.weight)} kg × ${x.reps}</b>${x.rpe!=null?' @ RPE '+x.rpe:''} ${x.pr&&x.pr.length?'<span class="tag pr">PR</span>':''}</span><button data-act="delSet" data-id="${x.id}">✕</button></li>`).join('') + `</ul>`;
@@ -518,6 +602,13 @@ function rWeek(){
       return `<td class="${cls}" data-act="cell" data-w="${w}" data-s="${esc(s.name)}">${lab}</td>`; }).join('') + `</tr>`;
   });
   h += `</table><div class="small mute" style="margin-top:6px">${both} of ${weeks.length} weeks with both heavy sessions.</div>`;
+  const recent = S.workouts.filter(w => w.status==='done' && w.source!=='fitnotes' && SESSION_TYPE[w.session]).sort((a,b) => (b.startedAt||0)-(a.startedAt||0));
+  SESSIONS.forEach(s => {
+    const l3 = recent.filter(w => w.session===s.name && durMin(w)!=null).slice(0,3);
+    if(l3.length===3){ const avg = Math.round(l3.reduce((a,w)=>a+durMin(w),0)/3), est = estMin(s.name,false);
+      if(avg > est*1.2) h += `<div class="banner small"><b>${esc(s.name)} is running long:</b> ${fmtDur(avg)} on average over the last 3, against about ${fmtDur(est)} planned. Check rest times, or trim a set if it keeps happening.</div>`; }
+  });
+  if(recent.length) h += `<h2>Recent sessions</h2><div class="card">` + recent.slice(0,10).map(w => `<div class="list-item small"><div><div>${esc(w.session)}${w.deload?' (deload)':''}</div><div class="mute">${dow(w.date)} ${fmt(w.date)} · ${wTod(w)||'time not recorded'}</div></div><div style="text-align:right"><div>${esc(w.mode||'')}</div><div class="mute">${fmtDur(durMin(w))}</div></div></div>`).join('') + `</div>`;
   return h;
 }
 
@@ -578,8 +669,9 @@ function rMore(){
     <button class="full" style="margin-top:8px" data-act="pickFile" data-k="json">Restore backup (JSON)</button>
     <button class="full" style="margin-top:8px" data-act="pickFile" data-k="fitnotes">Import FitNotes CSV</button>
     <input type="file" id="fileIn" accept=".json,.csv,text/csv,application/json" style="display:none"></div>
+  <div class="card"><h3>Block report</h3><div class="small mute">Consistency, timing and lift changes for a block. It also appears on Today in deload week.</div><button class="full" style="margin-top:8px" data-act="report" data-n="${blockWeek()>0?reportBlockNow():1}">Show block report</button></div>
   <div class="card"><h3>Plan</h3><button class="full" data-act="resetPlan">Reset plan to the spreadsheet</button></div>
-  <div class="small mute" style="text-align:center;margin:10px 0">Training · v1.3</div>`;
+  <div class="small mute" style="text-align:center;margin:10px 0">Training · v1.5</div>`;
 }
 
 /* ---------- files ---------- */
@@ -713,7 +805,7 @@ const A = {
       <button class="${sug==='Core only'?'okb':''} full" style="margin-top:8px" data-act="fin" data-m="Core only">Core only</button>
       <button class="full" style="margin-top:8px" data-act="close">Keep going</button>`);
   },
-  fin: d => { const w = activeWorkout(); w.mode = d.m; w.status = 'done'; w.finishedAt = Date.now(); saveWorkout(w); closeSheet(); stopTimer(); V.tab = 'today'; V.pick = null; toast('Session saved: '+d.m); render(); },
+  fin: d => { const w = activeWorkout(); w.mode = d.m; w.status = 'done'; w.finishedAt = Date.now(); saveWorkout(w); closeSheet(); stopTimer(); V.tab = 'today'; V.pick = null; toast('Session saved: '+d.m+' · '+wTod(w)+' · '+fmtDur(durMin(w))); render(); },
   cancelW: () => sheet(`<h2>Discard this session?</h2><div class="small mute">Deletes the session and its logged sets.</div><div class="row" style="margin-top:12px"><button class="grow" style="color:var(--bad)" data-act="cancelYes">Discard</button><button class="grow" data-act="close">Keep</button></div>`),
   cancelYes: () => { const w = activeWorkout(); S.sets.filter(x => x.workoutId===w.id).forEach(x => removeSet(x.id)); S.workouts = S.workouts.filter(x => x.id!==w.id); del('workouts',w.id); closeSheet(); stopTimer(); V.tab='today'; render(); },
   timerAdd: () => { T.end += 30000; T.beeped = false; tick(); },
@@ -751,6 +843,8 @@ const A = {
   pickFile: d => { const f = document.getElementById('fileIn'); f.dataset.k = d.k; f.value = ''; f.click(); },
   fnGo: () => fitnotesImport(),
   resetPlan: () => sheet(`<h2>Reset the plan?</h2><div class="small mute">Replaces your edited plan with the original spreadsheet. Logged sets are kept.</div><div class="row" style="margin-top:12px"><button class="grow" style="color:var(--bad)" data-act="resetYes">Reset</button><button class="grow" data-act="close">Cancel</button></div>`),
+  report: d => reportSheet(+d.n||1),
+  copyReport: async () => { try { await navigator.clipboard.writeText(V.reportTxt||''); toast('Report copied'); } catch(e){ toast('Copy failed: select and copy the text instead'); } },
   resetYes: () => { S.plan = freshPlan(); S.settings.planVersion = PLAN_VERSION; saveSettings(); savePlan(); closeSheet(); toast('Plan reset'); render(); },
 };
 document.addEventListener('click', e => { const t = e.target.closest('[data-act]'); if(!t || t.disabled) return; const f = A[t.dataset.act]; if(f){ e.preventDefault(); f(t.dataset,t); } });
